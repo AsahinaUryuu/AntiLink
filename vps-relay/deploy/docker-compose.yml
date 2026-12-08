@@ -1,0 +1,12 @@
+services:
+  antilink-relay:
+    build: ..
+    container_name: antilink-relay
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      - BIND_HOST=0.0.0.0
+      - PORT=8787
+    ports:
+      - "127.0.0.1:8787:8787"

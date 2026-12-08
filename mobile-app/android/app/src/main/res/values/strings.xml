@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">AntiLink</string>
+    <string name="title_activity_main">AntiLink</string>
+    <string name="package_name">io.antilink.mobile</string>
+    <string name="custom_url_scheme">io.antilink.mobile</string>
+</resources>

@@ -126,11 +126,23 @@ export interface ConversationSummary {
   isRunning: boolean;
 }
 
+export interface ChatAttachment {
+  name: string;
+  path: string;
+  mimeType?: string;
+  size?: number;
+  isImage?: boolean;
+  previewUrl?: string;
+  downloadUrl?: string;
+  localPreviewUrl?: string;
+}
+
 export interface ChatMessage {
   id: string;
   stepIndex: number;
   role: 'user' | 'assistant' | 'tool' | 'system';
   content: string;
+  attachments?: ChatAttachment[];
   thinking?: string;
   toolName?: string;
   toolParams?: unknown;
@@ -167,6 +179,7 @@ export interface RunEvent {
     totalTokens: number;
   };
   error?: string;
+  aborted?: boolean;
   timestamp: string;
 }
 
@@ -176,4 +189,35 @@ export interface WorkspaceBrowseResponse {
   drives: string[];
   recent: string[];
   folders: Array<{ name: string; path: string }>;
+}
+
+export interface FileInspectResponse {
+  exists: boolean;
+  path: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  isImage: boolean;
+  mtime: string;
+  previewUrl: string;
+  downloadUrl: string;
+  textPreview?: string;
+}
+
+export interface ApkInfoResponse {
+  available: boolean;
+  filename: string;
+  size: number;
+  updatedAt: string | null;
+  downloadUrl: string | null;
+}
+
+export interface RunFinishedEvent {
+  runId: string;
+  conversationId: string;
+  status: 'running' | 'done' | 'error' | 'aborted';
+  title?: string;
+  preview?: string;
+  unreadTotal?: number;
+  runs?: DashboardData['runs'];
 }

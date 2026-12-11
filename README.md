@@ -22,7 +22,17 @@
 - **折叠屏大屏深度适配**：
   - 折叠外屏 / 普通手机（`< 680dp`）：单栏高密度极简交互。
   - 展开内屏 / 平板 / 桌面（`≥ 680dp`）：自动升级为 **左侧主控看板 + 右侧宽屏对话** 双栏工作台，支持顶栏一键切换 **`宽屏`**（41:59 看代码最舒服）、**`折痕`**（50:50 对称护折痕 + CSS 物理铰链感知）与 **`专注`**（隐藏左栏全屏阅读）。
-  - Android 原生层启用 `resizeableActivity` 与折叠连续性配置，开合屏幕不断流、不丢草稿。
+  - Android 原生层启用 `resizeableActivity` 与折叠连续性重构，内外屏切换不卸载 DOM、不卡顿、按会话持久化草稿不丢失；手机输入法回车键支持正常换行，发送由独立按钮触发。
+- **PC 桌面端与手机端双向互通（v1.5 新增）**：
+  - 通过官方 `agy acp --stdio --app-data-dir antigravity` 直接共享 `~/.gemini/antigravity/` 会话库，自动匹配 `~/.gemini/config/projects/` 项目归属并同步摘要索引，移动端新建对话或原地续写 PC 桌面端会话后均可在 PC `Antigravity` 客户端完整查看并继续。
+  - 支持「电脑空闲时自动刷新 PC 桌面端」（检测到键鼠空闲且桌面端无运行任务时才自动刷新，绝不打断正在电脑前的操作）以及移动端一键「同步刷新 PC 桌面端」按钮与电脑端 `同步刷新PC桌面端.bat`。
+- **任务中止、长按编辑回滚与多项目并行（v1.2~v1.5）**：
+  - 支持一键中止运行中任务（含进程树清理与 ACP 优雅取消），并支持长按最后一条指令进行 **编辑重发与上一轮快照无损回滚**。
+  - 多会话/多项目并行互不串流，每条运行流独立维护事件序列号与视图令牌。
+- **极速双向图片/文件传输、工具调用折叠与后台通知（v1.3~v1.5）**：
+  - 选图自动客户端 WebP 压缩（1600px）并边选边分片预上传，ACP 首轮原生多模态看图；回复中的本地文件路径自动渲染为可点击卡片，支持服务端 Pillow 缓存 WebP 缩略图预览与原文件下载。
+  - 连续工具调用自动折叠为紧凑摘要卡片，AI 回复底部提供 **复制全文 / 引用追问 / 导出 Markdown** 快捷栏。
+  - 内置 Android 本地通知与前台保活服务（`TaskMonitorService`），锁屏或切后台后任务完成/报错第一时间推送提醒；设置页支持 **一键平滑重启宿主机** 与 **站内直下更新 APK**。
 - **防吞消息机制**：WebSocket 实时流式推送 + 服务端单调递增 `seq` 缓冲补齐接口，手机切后台或弱网重连后自动补齐未收消息。
 
 ### 2. 面向公网的多层安全架构
@@ -57,12 +67,17 @@ flowchart LR
 
 ```text
 AntiLink/
-├── server/               # 宿主机桥接服务（账号鉴权、真实日志遥测、agy CLI 流式驱动、VPS 出站隧道）
+├── server/               # 宿主机桥接服务（账号鉴权、遥测、agy ACP/CLI 驱动、桌面端同步、分片传图、VPS 隧道）
 ├── vps-relay/            # 部署在自己 VPS 上的轻量级反向隧道中转网关 + Caddy/Nginx/Docker 模板
 ├── mobile-app/           # React 19 + TypeScript + Vite + Capacitor 7 Android 移动端工程
 ├── releases/             # 预编译干净版 Android APK（不含任何个人配置）
-├── scripts/              # PowerShell 启动、初始化、防火墙放行与 APK 构建脚本
-├── 一键启动AntiLink.bat   # Windows 双击一键启动宿主机
+├── scripts/              # 启动、无窗口开机守护、桌面端同步刷新、账号初始化、防火墙放行与 APK 构建脚本
+├── 一键启动AntiLink.bat   # Windows 前台启动宿主机
+├── 注册开机后台自启.bat   # Windows 注册登录后无窗口后台守护计划任务
+├── 查看AntiLink服务状态.bat # 查看守护进程、本地端口与 VPS 隧道运行状态
+├── 重启AntiLink服务.bat   # 一键平滑重启宿主机后台服务
+├── 停止并取消开机自启.bat # 停止后台服务并注销开机自启计划任务
+├── 同步刷新PC桌面端.bat   # 一键同步手机会话并刷新 PC Antigravity 桌面端
 ├── 初始化账号与VPS配置.bat # Windows 交互式设置账号密码与 VPS 隧道密钥
 ├── 放行防火墙18789端口.bat # Windows 一键放行局域网 18789 端口
 └── 修改账号或重置密码.bat  # 命令行账号/密码管理工具
@@ -91,7 +106,7 @@ AntiLink/
 ### 方式一：家里局域网快速上手（1 分钟跑通）
 
 1. **安装手机端 APK**
-   - 直接下载仓库内预编译的干净版安装包：[releases/AntiLink-v1.0.0.apk](./releases/AntiLink-v1.0.0.apk)（也可在 GitHub Releases 页面下载）并安装到安卓手机 / 折叠屏。
+   - 直接下载仓库内预编译的干净版安装包：[releases/AntiLink-v1.5.0.apk](./releases/AntiLink-v1.5.0.apk)（也可在 GitHub Releases 页面下载）并安装到安卓手机 / 折叠屏。
 2. **初始化账号并启动电脑宿主机**
    - **Windows 用户**：
      1. 双击 `初始化账号与VPS配置.bat`（按提示设置你的用户名与至少 8 位强密码；询问 VPS 时先直接回车跳过）。
@@ -160,7 +175,7 @@ npm install && npm run build && node dist/index.js
 需本机安装 **Node.js >= 20**、**JDK 21** 与 **Android SDK (API 35)**：
 
 ```powershell
-# Windows 一键编译（产物输出至 releases/AntiLink-v1.0.0.apk）
+# Windows 一键编译（产物输出至 releases/AntiLink-v1.5.0.apk）
 .\scripts\build-apk.ps1
 ```
 

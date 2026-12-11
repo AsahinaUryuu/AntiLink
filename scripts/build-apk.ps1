@@ -36,6 +36,6 @@ Set-Location $androidDir
 
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $apkSrc = Join-Path $androidDir "app\build\outputs\apk\debug\app-debug.apk"
-$apkDst = Join-Path $outDir "AntiLink-v1.0.0.apk"
+$apkDst = Join-Path $outDir "AntiLink-v1.5.0.apk"
 Copy-Item -Path $apkSrc -Destination $apkDst -Force
 Write-Host "✅ APK 编译完成：$apkDst" -ForegroundColor Green

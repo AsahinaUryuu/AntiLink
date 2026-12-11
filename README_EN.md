@@ -17,7 +17,10 @@
   - **Swipe Left**: Delete conversation with confirmation dialog.
   - **Long Press** (or right-click): Context action sheet for Pin/Unpin, Rename, Move to Project/Standalone, Mark Read/Unread, Archive, Copy Title, and Delete.
 - **Model & 4-Tier Reasoning Effort Sheet**: Dynamically lists available models from `agy models` with inline `Low / Medium / High / XHigh` segmented selector and execution permission mode (`auto` / `accept-edits` / `plan`).
-- **Foldable Dual-Pane Ready**: Automatically switches from single-pane phone layout (`< 680dp`) to a **Master-Detail Dual-Pane Workspace** (`>= 680dp`) with one-tap `Wide (41/59)`, `Crease (50/50 + CSS viewport-segments aware)`, and `Focus` modes, plus seamless fold/unfold continuity.
+- **Foldable Dual-Pane Ready**: Automatically switches from single-pane phone layout (`< 680dp`) to a **Master-Detail Dual-Pane Workspace** (`>= 680dp`) with one-tap `Wide (41/59)`, `Crease (50/50 + CSS viewport-segments aware)`, and `Focus` modes, persistent non-unmounting shell + per-conversation drafts across fold/unfold transitions, and mobile IME newline support.
+- **Two-Way PC Desktop Sync (v1.5)**: Drives official `agy acp --stdio --app-data-dir antigravity` to share `~/.gemini/antigravity/` directly with the PC Antigravity Desktop App, automatically matching registered projects in `~/.gemini/config/projects/` and reconciling desktop summary indices, with optional idle-time auto-refresh and one-tap manual refresh.
+- **Abort, Long-Press Edit & Pre-Turn Rollback**: Clean process-tree/ACP cancellation plus long-press edit & resend with automatic pre-turn database snapshot rollback, and isolated per-run streaming for parallel multi-project tasks.
+- **Fast Bidirectional Media, Grouped Tool Calls & Background Notifications**: Client-side WebP compression + chunked pre-upload, native ACP multimodal image blocks, Pillow-cached thumbnail previews for clickable file chips, collapsible tool-call groups, AI reply quick actions (Copy / Quote / Export `.md`), Android background task notifications (`TaskMonitorService`), windowless Windows logon daemon scripts, and in-app APK updates & graceful host reload.
 - **Security-First Remote Access**: Zero open ports on your home router via outbound HMAC-SHA256 signed WebSocket tunnel (`vps-relay`), `scrypt` salted password hashing, rotating refresh tokens with remote device revocation, brute-force lockouts, loopback-only initial admin bootstrap, and built-in **TOTP 2FA**.
 
 ---
@@ -44,7 +47,7 @@
   ```
 
 ### 2. Install Android App
-Download the prebuilt clean APK from [`releases/AntiLink-v1.0.0.apk`](./releases/AntiLink-v1.0.0.apk) (or GitHub Releases), install it on Android, add your LAN (`http://<PC-LAN-IP>:18789`) or VPS (`https://your-domain.com`) node, and sign in.
+Download the prebuilt clean APK from [`releases/AntiLink-v1.5.0.apk`](./releases/AntiLink-v1.5.0.apk) (or GitHub Releases), install it on Android, add your LAN (`http://<PC-LAN-IP>:18789`) or VPS (`https://your-domain.com`) node, and sign in.
 
 ### 3. Optional VPS Relay Setup (Access Anywhere)
 1. Upload `vps-relay/` to your VPS, copy `.env.example` to `.env`, and set a strong 64-hex `TUNNEL_SECRET` (same as `VPS_TUNNEL_SECRET` in `server/.env`).

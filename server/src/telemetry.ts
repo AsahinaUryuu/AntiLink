@@ -55,11 +55,22 @@ export interface ConversationSummaryItem {
   isRunning: boolean;
 }
 
+export interface ChatAttachmentItem {
+  name: string;
+  path: string;
+  mimeType?: string;
+  size?: number;
+  isImage?: boolean;
+  previewUrl?: string;
+  downloadUrl?: string;
+}
+
 export interface ParsedChatMessage {
   id: string;
   stepIndex: number;
   role: 'user' | 'assistant' | 'tool' | 'system';
   content: string;
+  attachments?: ChatAttachmentItem[];
   thinking?: string;
   toolName?: string;
   toolParams?: unknown;
@@ -76,6 +87,7 @@ export interface ParsedChatMessage {
 
 export interface SessionMetaOverride {
   title?: string;
+  titleManual?: boolean;
   workspacePath?: string;
   model?: string;
   effort?: string;
@@ -151,11 +163,44 @@ function decodeFileUri(uri: string): string {
   }
 }
 
+export function extractAttachmentsFromUserContent(raw: string): ChatAttachmentItem[] {
+  if (!raw) return [];
+  const blockMatch = raw.match(/<ANTILINK_ATTACHMENTS>([\s\S]*?)<\/ANTILINK_ATTACHMENTS>/i);
+  if (!blockMatch) return [];
+  const lines = blockMatch[1].split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const items: ChatAttachmentItem[] = [];
+  for (const line of lines) {
+    const m = line.match(/^\[([^|\]]+)\|([^|\]]*)\|(\d*)\]\s*(.+)$/);
+    if (m) {
+      const name = m[1].trim();
+      const mimeType = m[2].trim() || undefined;
+      const size = m[3] ? Number(m[3]) : undefined;
+      const filePath = m[4].trim();
+      if (filePath) {
+        items.push({
+          name: name || path.basename(filePath),
+          path: filePath,
+          mimeType,
+          size: Number.isFinite(size) ? size : undefined,
+          isImage: Boolean(mimeType?.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(filePath)),
+        });
+      }
+    }
+  }
+  return items;
+}
+
 export function cleanUserContent(raw: string): string {
   if (!raw) return '';
   const match = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
-  if (match) return match[1].trim();
-  return raw.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '').trim();
+  const extracted = match
+    ? match[1].trim()
+    : raw.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '').trim();
+  return extracted
+    .replace(/<ANTILINK_EDIT_NOTICE>[\s\S]*?<\/ANTILINK_EDIT_NOTICE>\s*/gi, '')
+    .replace(/<ANTILINK_ATTACHMENTS>[\s\S]*?<\/ANTILINK_ATTACHMENTS>\s*/gi, '')
+    .replace(/^（用户随本条指令上传了以上本地文件\/图片，请先使用 read_file 工具查看对应路径后再回复）\s*/m, '')
+    .trim();
 }
 
 function detectModelFamily(model: string): 'gemini' | 'claude' | 'other' {
@@ -263,6 +308,15 @@ export class TelemetryService {
       (acc, m) => (m.deleted || m.archived ? acc : acc + (m.unreadCount || 0)),
       0,
     );
+  }
+
+  public invalidateConversationCache(conversationId: string): void {
+    for (const [filePath, cached] of this.transcriptCache.entries()) {
+      if (cached.conversationId === conversationId) {
+        this.transcriptCache.delete(filePath);
+      }
+    }
+    this.sqliteCache.fetchedAt = 0;
   }
 
   public deleteConversation(id: string, purgeLocalCli = false): { purgedCli: boolean } {
@@ -589,7 +643,7 @@ export class TelemetryService {
     const transcripts = this.scanAllTranscripts();
     const summaries = await this.fetchSqliteSummaries();
 
-    // Map normalized workspace path -> canonical custom project display name (e.g. z:\ai\video -> PickVideo)
+    // Map normalized workspace path -> canonical custom project display name (e.g. c:\projects\my-app -> MyApp)
     const wsNameMap = new Map<string, string>();
     for (const row of summaries.values()) {
       const ws = parseWorkspaceUri(row.workspace_uris || '');
@@ -729,11 +783,49 @@ export class TelemetryService {
   public findTranscriptFile(conversationId: string): { filePath: string; source: 'cli' | 'desktop' } | null {
     // Sanitize ID to prevent path traversal
     if (!/^[a-zA-Z0-9_-]{6,80}$/.test(conversationId)) return null;
-    for (const root of this.getBrainRoots()) {
+    // Prefer desktop (`antigravity`) first when both exist so PC Desktop stays the canonical store
+    const orderedRoots = [...this.getBrainRoots()].sort((a, b) =>
+      a.source === b.source ? 0 : a.source === 'desktop' ? -1 : 1,
+    );
+    for (const root of orderedRoots) {
       const candidate = path.join(root.dir, conversationId, '.system_generated', 'logs', 'transcript.jsonl');
       if (fs.existsSync(candidate)) {
         return { filePath: candidate, source: root.source };
       }
+    }
+    return null;
+  }
+
+  public findConversationStore(conversationId: string): 'desktop' | 'cli' | null {
+    if (!/^[a-zA-Z0-9_-]{6,80}$/.test(conversationId)) return null;
+    const home = os.homedir();
+    const desktopDb = path.join(home, '.gemini', 'antigravity', 'conversations', `${conversationId}.db`);
+    const desktopTranscript = path.join(
+      home,
+      '.gemini',
+      'antigravity',
+      'brain',
+      conversationId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    if (fs.existsSync(desktopDb) || fs.existsSync(desktopTranscript)) {
+      return 'desktop';
+    }
+    const cliDb = path.join(home, '.gemini', 'antigravity-cli', 'conversations', `${conversationId}.db`);
+    const cliTranscript = path.join(
+      home,
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      conversationId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    if (fs.existsSync(cliDb) || fs.existsSync(cliTranscript)) {
+      return 'cli';
     }
     return null;
   }
@@ -784,13 +876,16 @@ export class TelemetryService {
         totalTokens += inTok + cacheTok + outTok;
 
         if (type === 'USER_INPUT') {
-          const content = cleanUserContent(String(obj.content || ''));
-          if (!content) continue;
+          const rawStr = String(obj.content || '');
+          const attachments = extractAttachmentsFromUserContent(rawStr);
+          const content = cleanUserContent(rawStr);
+          if (!content && attachments.length === 0) continue;
           messages.push({
             id: `${conversationId}-s${stepIndex}`,
             stepIndex,
             role: 'user',
             content,
+            attachments: attachments.length > 0 ? attachments : undefined,
             createdAt,
           });
         } else if (type === 'PLANNER_RESPONSE') {
@@ -847,7 +942,8 @@ export class TelemetryService {
       }
     }
 
-    const workspacePath = override.workspacePath || parseWorkspaceUri(sql?.workspace_uris || '');
+    const workspacePath =
+      override.workspacePath !== undefined ? override.workspacePath : parseWorkspaceUri(sql?.workspace_uris || '');
     const normWsKey = normalizeWorkspaceKey(workspacePath);
     const isProject = Boolean(normWsKey || (sql?.project_name && sql.project_name.trim()));
     const firstUser = messages.find((m) => m.role === 'user')?.content || '';

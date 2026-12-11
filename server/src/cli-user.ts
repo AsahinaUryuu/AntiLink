@@ -56,7 +56,7 @@ async function main() {
       auth.resetPassword(username, password);
       console.log(`✅ 密码已重置成功！`);
     } else {
-      const displayName = (await rl.question('请输入界面显示昵称 (例如 Admin): ')).trim() || username;
+      const displayName = (await rl.question('请输入界面显示昵称 (直接回车默认与用户名一致): ')).trim() || username;
       const user = auth.createUser(username, password, displayName);
       console.log(`✅ 管理员账号创建成功：${user.username} (${user.displayName})`);
     }

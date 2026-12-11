@@ -1,5 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Bell,
+  BellOff,
+  Download,
   KeyRound,
   LogOut,
   Moon,
@@ -10,8 +13,15 @@ import {
   Sun,
   Trash2,
 } from 'lucide-react';
-import { formatResetTime, type ApiClient } from '../api/client';
-import type { AuthSessionItem, DashboardData, ThemeMode, UsageSnapshot, UserInfo } from '../types';
+import { formatRelativeTime, formatResetTime, type ApiClient } from '../api/client';
+import type { ApkInfoResponse, AuthSessionItem, DashboardData, ThemeMode, UsageSnapshot, UserInfo } from '../types';
+import { formatBytes } from '../utils/imageFast';
+import {
+  ensureNotificationPermission,
+  isNotificationsEnabled,
+  sendTestNotification,
+  setNotificationsEnabled,
+} from '../utils/notifications';
 
 interface AccountSettingsSheetProps {
   open: boolean;
@@ -43,6 +53,13 @@ export const AccountSettingsSheet: React.FC<AccountSettingsSheetProps> = ({
   const [tab, setTab] = useState<'overview' | 'security' | 'devices'>('overview');
   const [sessions, setSessions] = useState<AuthSessionItem[]>([]);
   const [refreshingUsage, setRefreshingUsage] = useState(false);
+  const [apkInfo, setApkInfo] = useState<ApkInfoResponse | null>(null);
+  const [loadingApk, setLoadingApk] = useState(false);
+  const [notifEnabled, setNotifEnabled] = useState<boolean>(isNotificationsEnabled);
+  const [testingNotif, setTestingNotif] = useState(false);
+  const [reloadingHost, setReloadingHost] = useState(false);
+  const [refreshingDesktop, setRefreshingDesktop] = useState(false);
+  const [autoRefreshDesktop, setAutoRefreshDesktop] = useState(true);
 
   // Password form
   const [curPwd, setCurPwd] = useState('');
@@ -61,9 +78,105 @@ export const AccountSettingsSheet: React.FC<AccountSettingsSheetProps> = ({
         .then((r) => setSessions(r.sessions))
         .catch(() => {});
     }
+    if (open && tab === 'overview') {
+      setLoadingApk(true);
+      api
+        .getLatestApkInfo()
+        .then((r) => setApkInfo(r))
+        .catch(() => setApkInfo(null))
+        .finally(() => setLoadingApk(false));
+      api
+        .getDesktopSyncSettings()
+        .then((r) => setAutoRefreshDesktop(r.autoRefreshDesktop))
+        .catch(() => {});
+    }
   }, [open, tab, api]);
 
   if (!open) return null;
+
+  const handleToggleNotif = async () => {
+    setMsg(null);
+    if (!notifEnabled) {
+      const granted = await ensureNotificationPermission();
+      setNotificationsEnabled(true);
+      setNotifEnabled(true);
+      setMsg(
+        granted
+          ? { type: 'ok', text: '已开启后台任务通知，任务完成或报错时会及时提醒' }
+          : { type: 'err', text: '已开启开关，但系统通知权限未授予，请在手机系统设置中允许 AntiLink 发送通知' },
+      );
+    } else {
+      setNotificationsEnabled(false);
+      setNotifEnabled(false);
+      setMsg({ type: 'ok', text: '已关闭后台任务通知' });
+    }
+  };
+
+  const handleTestNotif = async () => {
+    setTestingNotif(true);
+    setMsg(null);
+    try {
+      const ok = await sendTestNotification();
+      setMsg(
+        ok
+          ? { type: 'ok', text: '测试通知已发送，请留意手机顶部通知栏' }
+          : { type: 'err', text: '通知权限未授予，请在系统设置中允许通知后重试' },
+      );
+    } finally {
+      setTestingNotif(false);
+    }
+  };
+
+  const handleDownloadApk = () => {
+    if (!apkInfo?.downloadUrl) return;
+    const url = api.resolveUrl(apkInfo.downloadUrl);
+    window.open(url, '_blank', 'noopener,noreferrer');
+    setMsg({ type: 'ok', text: `正在下载 ${apkInfo.filename}，下载完成后点击即可覆盖安装` });
+  };
+
+  const handleReloadHost = async () => {
+    setReloadingHost(true);
+    setMsg(null);
+    try {
+      const res = await api.reloadHost();
+      setMsg({ type: 'ok', text: res.message || '宿主机正在平滑重启，约 5 秒内恢复在线' });
+    } catch (err) {
+      setMsg({ type: 'err', text: (err as Error).message });
+    } finally {
+      setReloadingHost(false);
+    }
+  };
+
+  const handleRefreshDesktop = async () => {
+    setRefreshingDesktop(true);
+    setMsg(null);
+    try {
+      const res = await api.refreshDesktopApp(false);
+      setMsg({ type: res.ok ? 'ok' : 'err', text: res.message });
+    } catch (err) {
+      setMsg({ type: 'err', text: (err as Error).message });
+    } finally {
+      setRefreshingDesktop(false);
+    }
+  };
+
+  const handleToggleAutoRefreshDesktop = async () => {
+    const next = !autoRefreshDesktop;
+    setAutoRefreshDesktop(next);
+    try {
+      const res = await api.updateDesktopSyncSettings(next);
+      setAutoRefreshDesktop(res.autoRefreshDesktop);
+      setMsg({
+        type: 'ok',
+        text: res.autoRefreshDesktop
+          ? '已开启：电脑空闲时自动刷新 PC Antigravity 桌面端显示手机新消息'
+          : '已关闭自动刷新（消息仍会写入桌面端数据库，可随时手动点击刷新）',
+      });
+    } catch (err) {
+      setAutoRefreshDesktop(!next);
+      setMsg({ type: 'err', text: (err as Error).message });
+    }
+  };
 
   const handleRefreshQuota = async () => {
     setRefreshingUsage(true);
@@ -310,8 +423,164 @@ export const AccountSettingsSheet: React.FC<AccountSettingsSheetProps> = ({
                         : dashboard.host.tunnel.state}
                   </strong>
                 </div>
+                <div
+                  style={{
+                    marginTop: 6,
+                    paddingTop: 8,
+                    borderTop: '1px solid var(--border-card)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--text-primary)' }}>
+                      电脑空闲时自动刷新桌面端
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      手机每轮对话完成后自动同步项目归属并在电脑空闲时刷新 PC 界面
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoRefreshDesktop}
+                    className={`toggle-switch ${autoRefreshDesktop ? 'on' : ''}`}
+                    onClick={() => void handleToggleAutoRefreshDesktop()}
+                  >
+                    <span className="toggle-knob" />
+                  </button>
+                </div>
+                <div style={{ marginTop: 6, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    style={{ height: 34, fontSize: 12 }}
+                    disabled={refreshingDesktop}
+                    onClick={() => void handleRefreshDesktop()}
+                  >
+                    <RefreshCw size={13} className={refreshingDesktop ? 'spin' : ''} />
+                    {refreshingDesktop ? '同步刷新中...' : '同步刷新PC桌面端'}
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    style={{ height: 34, fontSize: 12 }}
+                    disabled={reloadingHost}
+                    onClick={() => void handleReloadHost()}
+                  >
+                    <RefreshCw size={13} className={reloadingHost ? 'spin' : ''} />
+                    {reloadingHost ? '正在请求重启...' : '平滑重启电脑服务'}
+                  </button>
+                </div>
               </div>
             )}
+
+            {/* Background Task Notification Card */}
+            <div
+              style={{
+                padding: '12px 14px',
+                borderRadius: 16,
+                background: 'var(--bg-sheet-card)',
+                border: '1px solid var(--border-card)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                  {notifEnabled ? (
+                    <Bell size={16} color="var(--accent)" style={{ flexShrink: 0 }} />
+                  ) : (
+                    <BellOff size={16} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+                  )}
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 700 }}>后台任务完成通知</div>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      锁屏或切出 App 后，任务完成/报错第一时间推送提醒
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={notifEnabled}
+                  className={`toggle-switch ${notifEnabled ? 'on' : ''}`}
+                  onClick={() => void handleToggleNotif()}
+                >
+                  <span className="toggle-knob" />
+                </button>
+              </div>
+              {notifEnabled && (
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  style={{ height: 34, fontSize: 12 }}
+                  disabled={testingNotif}
+                  onClick={() => void handleTestNotif()}
+                >
+                  <Bell size={13} />
+                  {testingNotif ? '发送中...' : '发送一条测试通知'}
+                </button>
+              )}
+            </div>
+
+            {/* Direct APK Update Download Card (No QQ required!) */}
+            <div
+              style={{
+                padding: '12px 14px',
+                borderRadius: 16,
+                background: 'var(--bg-sheet-card)',
+                border: '1px solid var(--border-card)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 9,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: 13.5, fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <Download size={15} color="var(--accent)" />
+                  电脑端最新安装包 (APK)
+                </span>
+                <button
+                  type="button"
+                  style={{ fontSize: 11.5, color: 'var(--accent-text)', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                  onClick={() => {
+                    setLoadingApk(true);
+                    api
+                      .getLatestApkInfo()
+                      .then((r) => setApkInfo(r))
+                      .catch(() => setApkInfo(null))
+                      .finally(() => setLoadingApk(false));
+                  }}
+                >
+                  <RefreshCw size={12} className={loadingApk ? 'spin' : ''} /> 检查
+                </button>
+              </div>
+              {apkInfo?.available ? (
+                <>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    {apkInfo.filename} · {formatBytes(apkInfo.size)}
+                    {apkInfo.updatedAt ? ` · 构建于 ${formatRelativeTime(apkInfo.updatedAt)}` : ''}
+                  </div>
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    style={{ height: 38, fontSize: 13 }}
+                    onClick={handleDownloadApk}
+                  >
+                    <Download size={14} />
+                    直接下载并更新 APK
+                  </button>
+                </>
+              ) : (
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  {loadingApk ? '正在检查电脑端最新构建...' : '当前宿主机版本暂未提供直下接口或尚未编译 APK'}
+                </div>
+              )}
+            </div>
 
             <button
               type="button"

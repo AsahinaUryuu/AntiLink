@@ -1,8 +1,11 @@
 import type {
+  ApkInfoResponse,
   AuthSessionItem,
+  ChatAttachment,
   ChatMessage,
   ConversationSummary,
   DashboardData,
+  FileInspectResponse,
   ModelFamily,
   ProjectGroupSummary,
   RunEvent,
@@ -116,6 +119,16 @@ export class ApiClient {
   private url(path: string): string {
     const base = normalizeBaseUrl(this.node.baseUrl);
     return base ? `${base}${path}` : path;
+  }
+
+  public resolveUrl(pathOrUrl: string): string {
+    if (!pathOrUrl) return '';
+    if (/^https?:\/\//i.test(pathOrUrl) || pathOrUrl.startsWith('blob:') || pathOrUrl.startsWith('data:')) {
+      return pathOrUrl;
+    }
+    const base = normalizeBaseUrl(this.node.baseUrl);
+    if (base) return `${base}${pathOrUrl.startsWith('/') ? pathOrUrl : `/${pathOrUrl}`}`;
+    return pathOrUrl;
   }
 
   public buildWsUrl(): string {
@@ -314,7 +327,11 @@ export class ApiClient {
       summary: ConversationSummary;
       messages: ChatMessage[];
       activeRunId: string | null;
+      activeRunPrompt?: string | null;
+      activeRunAttachments?: ChatAttachment[];
+      activeRunStartedAt?: string | null;
       activeRunEvents: RunEvent[];
+      canRollbackLastTurn?: boolean;
     }>(`/api/conversations/${encodeURIComponent(id)}`);
   }
 
@@ -346,7 +363,15 @@ export class ApiClient {
 
   public sendMessage(
     conversationId: string,
-    payload: { prompt: string; model: string; effort?: string; mode: 'auto' | 'accept-edits' | 'plan'; workspacePath: string },
+    payload: {
+      prompt: string;
+      model: string;
+      effort?: string;
+      mode: 'auto' | 'accept-edits' | 'plan';
+      workspacePath: string;
+      replaceLastTurn?: boolean;
+      attachments?: Array<{ name: string; path: string; mimeType?: string; size?: number }>;
+    },
   ) {
     return this.request<{
       runId: string;
@@ -356,6 +381,9 @@ export class ApiClient {
       mode: string;
       workspacePath: string;
       startedAt: string;
+      rolledBack?: boolean;
+      replacedConversationId?: string | null;
+      canRollbackLastTurn?: boolean;
     }>(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -363,9 +391,12 @@ export class ApiClient {
   }
 
   public abortRun(runId: string) {
-    return this.request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}/abort`, {
-      method: 'POST',
-    });
+    return this.request<{ ok: boolean; runId?: string; conversationId?: string | null }>(
+      `/api/runs/${encodeURIComponent(runId)}/abort`,
+      {
+        method: 'POST',
+      },
+    );
   }
 
   public getRunEvents(runId: string, afterSeq = 0) {
@@ -378,6 +409,116 @@ export class ApiClient {
     const q = dir ? `?dir=${encodeURIComponent(dir)}` : '';
     return this.request<WorkspaceBrowseResponse>(`/api/workspaces${q}`);
   }
+
+  public async uploadFileChunked(
+    blob: Blob,
+    filename: string,
+    mimeType: string,
+    onProgress?: (pct: number) => void,
+  ): Promise<ChatAttachment> {
+    const CHUNK_BYTES = 1200 * 1024; // ~1.2MB raw -> ~1.6MB base64 JSON (fast & safe under 5MB VPS limit)
+    const buffer = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    const totalChunks = Math.max(1, Math.ceil(bytes.length / CHUNK_BYTES));
+    const uploadId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+    let completed = 0;
+    let finalFile: ChatAttachment | null = null;
+
+    const sendChunk = async (chunkIndex: number) => {
+      const start = chunkIndex * CHUNK_BYTES;
+      const end = Math.min(bytes.length, start + CHUNK_BYTES);
+      const slice = bytes.subarray(start, end);
+      const dataBase64 = uint8ToBase64(slice);
+
+      const res = await this.request<{
+        done: boolean;
+        file?: ChatAttachment;
+      }>('/api/files/upload-chunk', {
+        method: 'POST',
+        body: JSON.stringify({
+          uploadId,
+          chunkIndex,
+          totalChunks,
+          filename,
+          mimeType,
+          dataBase64,
+        }),
+      });
+      completed += 1;
+      onProgress?.(Math.min(99, Math.round((completed / totalChunks) * 100)));
+      if (res.done && res.file) {
+        finalFile = res.file;
+      }
+    };
+
+    if (totalChunks === 1) {
+      await sendChunk(0);
+    } else {
+      // Upload chunks with 2-way parallelism, keeping final chunk last so assembly happens cleanly once
+      const indices = Array.from({ length: totalChunks - 1 }, (_, i) => i);
+      let cursor = 0;
+      const workers = Array.from({ length: Math.min(2, indices.length) }, async () => {
+        while (cursor < indices.length) {
+          const idx = indices[cursor++];
+          await sendChunk(idx);
+        }
+      });
+      await Promise.all(workers);
+      await sendChunk(totalChunks - 1);
+    }
+
+    onProgress?.(100);
+    if (!finalFile) {
+      throw new Error('文件上传未能完成组装，请重试');
+    }
+    return finalFile;
+  }
+
+  public signFile(filePath: string, workspacePath?: string) {
+    return this.request<FileInspectResponse>('/api/files/sign', {
+      method: 'POST',
+      body: JSON.stringify({ path: filePath, workspacePath }),
+    });
+  }
+
+  public getLatestApkInfo() {
+    return this.request<ApkInfoResponse>('/api/app/apk-info');
+  }
+
+  public reloadHost() {
+    return this.request<{ ok: boolean; running: number; message: string }>('/api/host/reload', {
+      method: 'POST',
+    });
+  }
+
+  public getDesktopSyncSettings() {
+    return this.request<{ autoRefreshDesktop: boolean }>('/api/desktop/sync-settings');
+  }
+
+  public updateDesktopSyncSettings(autoRefreshDesktop: boolean) {
+    return this.request<{ autoRefreshDesktop: boolean }>('/api/desktop/sync-settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ autoRefreshDesktop }),
+    });
+  }
+
+  public refreshDesktopApp(force = false) {
+    return this.request<{ ok: boolean; refreshed: boolean; message: string }>('/api/desktop/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    });
+  }
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const sub = bytes.subarray(i, Math.min(bytes.length, i + CHUNK));
+    binary += String.fromCharCode(...sub);
+  }
+  return btoa(binary);
 }
 
 export function detectDeviceName(): string {

@@ -9,9 +9,12 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { AgyEngine, type RunEvent } from './agy.js';
 import { AuthService } from './auth.js';
 import { loadConfig, probeLocalProxy } from './config.js';
+import { DesktopSyncService } from './desktopSync.js';
+import { FileService } from './fileService.js';
 import { createApiRouter } from './routes.js';
-import { TelemetryService } from './telemetry.js';
+import { cleanUserContent, TelemetryService } from './telemetry.js';
 import { TunnelClient } from './tunnelClient.js';
+import { TurnSnapshotManager } from './turnSnapshot.js';
 
 interface AuthedSocket extends WebSocket {
   userId?: string;
@@ -26,8 +29,14 @@ async function main() {
 
   const auth = new AuthService(config.dataDir, config.jwtSecret);
   const telemetry = new TelemetryService(config.dataDir);
+  const snapshots = new TurnSnapshotManager(config.dataDir);
+  const files = new FileService(config.dataDir, config.jwtSecret);
+  const projectRoot = fs.existsSync(path.join(process.cwd(), 'scripts'))
+    ? process.cwd()
+    : path.resolve(process.cwd(), '..');
+  const desktopSync = new DesktopSyncService(projectRoot, config.dataDir);
   const agy = new AgyEngine(config, detectedProxy);
-  const tunnel = new TunnelClient(config, detectedProxy);
+  const tunnel = new TunnelClient(config, detectedProxy, (proxy) => agy.setProxyUrl(proxy));
 
   const app = express();
   app.disable('x-powered-by');
@@ -46,7 +55,7 @@ async function main() {
       allowedHeaders: ['Content-Type', 'Authorization', 'X-Device-Name'],
     }),
   );
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '5mb' }));
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
@@ -65,23 +74,74 @@ async function main() {
     broadcast('run_event', evt);
   });
 
+  agy.on('session_title', (info: { conversationId: string; title: string }) => {
+    if (!info?.conversationId || !info?.title) return;
+    const existing = telemetry.getSessionMeta(info.conversationId);
+    if (existing.titleManual) return;
+    telemetry.updateSessionMeta(info.conversationId, { title: info.title.slice(0, 80) });
+    broadcast('conversation_updated', {
+      conversationId: info.conversationId,
+      unreadTotal: telemetry.getTotalUnread(),
+    });
+  });
+
   agy.on('run_finished', (run) => {
+    if (run.conversationId && !run.conversationId.startsWith('pending-')) {
+      telemetry.invalidateConversationCache(run.conversationId);
+    }
     const anyViewing = Array.from(clients).some(
       (c) => c.readyState === WebSocket.OPEN && c.activeConversationId === run.conversationId,
     );
-    if (!anyViewing && run.conversationId && !run.conversationId.startsWith('pending-')) {
+    if (!anyViewing && run.status !== 'aborted' && run.conversationId && !run.conversationId.startsWith('pending-')) {
       telemetry.incrementUnread(run.conversationId);
     }
+    const meta = run.conversationId ? telemetry.getSessionMeta(run.conversationId) : {};
+    const title = meta.title || cleanUserContent(run.prompt || '').replace(/\s+/g, ' ').slice(0, 32) || 'Antigravity 任务';
+    const rawPreview =
+      run.status === 'error'
+        ? run.lastError || '任务执行出错'
+        : run.lastTextPreview || '任务已完成，点击查看回复';
+    const preview = rawPreview
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/[#*`>\r\n]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 120);
+
     broadcast('run_finished', {
       runId: run.runId,
       conversationId: run.conversationId,
       status: run.status,
+      title,
+      preview,
       unreadTotal: telemetry.getTotalUnread(),
       runs: agy.getActiveRunStats(),
     });
+
+    // Sync conversation metadata/project_id/proto to PC Desktop Antigravity store so it appears in Antigravity.exe!
+    if (run.conversationId && !run.conversationId.startsWith('pending-') && run.status !== 'aborted') {
+      const wsPath = meta.workspacePath !== undefined ? meta.workspacePath : run.workspacePath;
+      void desktopSync
+        .syncConversation({
+          conversationId: run.conversationId,
+          workspacePath: wsPath,
+          title,
+          migrateFromCli: run.appDataDir === 'antigravity-cli',
+        })
+        .then((syncRes) => {
+          if (syncRes.ok) {
+            if (syncRes.migrated) {
+              telemetry.updateSessionMeta(run.conversationId, { source: 'desktop' });
+            }
+            telemetry.invalidateConversationCache(run.conversationId);
+            desktopSync.scheduleAutoRefreshIfIdle(() => agy.getActiveRunStats().running === 0);
+          }
+        })
+        .catch(() => {});
+    }
   });
 
-  app.use('/api', createApiRouter({ config, auth, telemetry, agy, tunnel, broadcast }));
+  app.use('/api', createApiRouter({ config, auth, telemetry, snapshots, files, desktopSync, agy, tunnel, broadcast }));
 
   // Serve built mobile web app if present
   const webDist = path.resolve(process.cwd(), '..', 'mobile-app', 'dist');

@@ -133,7 +133,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             <label className="field-label">界面显示昵称</label>
             <input
               className="field-input"
-              placeholder="例如 Admin"
+              placeholder="例如 我的名字（可选）"
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
             />

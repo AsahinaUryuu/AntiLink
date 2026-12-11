@@ -43,7 +43,7 @@ const CodeBlock: React.FC<CodeBlockProps> = ({ lang, code }) => {
   );
 };
 
-function renderInline(text: string): React.ReactNode[] {
+function renderInline(text: string, onFileClick?: (filePath: string, label: string) => void): React.ReactNode[] {
   const tokens: React.ReactNode[] = [];
   // Match inline code, markdown links [label](url), bold **...**, italic *...*
   const pattern = /(`[^`]+`|\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|\*[^*\n]+\*)/g;
@@ -70,12 +70,34 @@ function renderInline(text: string): React.ReactNode[] {
             </a>,
           );
         } else {
-          tokens.push(
-            <span key={key++} className="md-file-chip" title={decodeURIComponent(href.replace(/^file:\/\/\/?/i, ''))}>
-              <FileText size={11} />
-              {label}
-            </span>,
-          );
+          const decodedPath = (() => {
+            try {
+              return decodeURIComponent(href.replace(/^file:\/\/\/?/i, ''));
+            } catch {
+              return href.replace(/^file:\/\/\/?/i, '');
+            }
+          })();
+          if (onFileClick) {
+            tokens.push(
+              <button
+                key={key++}
+                type="button"
+                className="md-file-chip clickable"
+                title={decodedPath}
+                onClick={() => onFileClick(href, label)}
+              >
+                <FileText size={11} />
+                {label}
+              </button>,
+            );
+          } else {
+            tokens.push(
+              <span key={key++} className="md-file-chip" title={decodedPath}>
+                <FileText size={11} />
+                {label}
+              </span>,
+            );
+          }
         }
       } else {
         tokens.push(token);
@@ -97,7 +119,10 @@ function renderInline(text: string): React.ReactNode[] {
   return tokens;
 }
 
-export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
+export const MarkdownView: React.FC<{
+  content: string;
+  onFileClick?: (filePath: string, label: string) => void;
+}> = ({ content, onFileClick }) => {
   const segments: Array<{ type: 'text' | 'code'; lang?: string; body: string }> = [];
   const fenceRegex = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
   let last = 0;
@@ -132,21 +157,21 @@ export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
               if (trimmed.startsWith('### ')) {
                 return (
                   <div key={j} style={{ fontWeight: 750, fontSize: 14.5, marginTop: 4 }}>
-                    {renderInline(trimmed.slice(4))}
+                    {renderInline(trimmed.slice(4), onFileClick)}
                   </div>
                 );
               }
               if (trimmed.startsWith('## ')) {
                 return (
                   <div key={j} style={{ fontWeight: 800, fontSize: 15.5, marginTop: 6 }}>
-                    {renderInline(trimmed.slice(3))}
+                    {renderInline(trimmed.slice(3), onFileClick)}
                   </div>
                 );
               }
               if (trimmed.startsWith('# ')) {
                 return (
                   <div key={j} style={{ fontWeight: 800, fontSize: 16.5, marginTop: 6 }}>
-                    {renderInline(trimmed.slice(2))}
+                    {renderInline(trimmed.slice(2), onFileClick)}
                   </div>
                 );
               }
@@ -154,7 +179,7 @@ export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
                 return (
                   <div key={j} style={{ paddingLeft: 14, position: 'relative' }}>
                     <span style={{ position: 'absolute', left: 3, color: 'var(--accent)' }}>•</span>
-                    {renderInline(trimmed.replace(/^[-*•]\s+/, ''))}
+                    {renderInline(trimmed.replace(/^[-*•]\s+/, ''), onFileClick)}
                   </div>
                 );
               }
@@ -173,11 +198,11 @@ export const MarkdownView: React.FC<{ content: string }> = ({ content }) => {
                     >
                       {ol[1]}.
                     </span>
-                    {renderInline(ol[2])}
+                    {renderInline(ol[2], onFileClick)}
                   </div>
                 );
               }
-              return <p key={j}>{renderInline(line)}</p>;
+              return <p key={j}>{renderInline(line, onFileClick)}</p>;
             })}
           </div>
         );

@@ -15,11 +15,20 @@ import type {
   ModelFamily,
   ProjectGroupSummary,
   RunEvent,
+  RunFinishedEvent,
   ServerNodeProfile,
   ThemeMode,
   UsageSnapshot,
   UserInfo,
 } from './types';
+import {
+  ensureNotificationPermission,
+  initNotificationChannel,
+  isNotificationsEnabled,
+  listenNotificationTap,
+  notifyTaskFinished,
+  syncBackgroundKeepAlive,
+} from './utils/notifications';
 import { AccountSettingsSheet } from './components/AccountSettingsSheet';
 import { ConversationActionSheet } from './components/ConversationActionSheet';
 import { LoginView } from './components/LoginView';
@@ -102,6 +111,7 @@ export const App: React.FC = () => {
 
   const [screen, setScreen] = useState<'home' | 'chat'>('home');
   const [activeConversationId, setActiveConversationId] = useState<string>('new');
+  const [chatSessionNonce, setChatSessionNonce] = useState<number>(0);
   const [draftWorkspace, setDraftWorkspace] = useState<string | undefined>(undefined);
   const [nodeSheetOpen, setNodeSheetOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -112,9 +122,26 @@ export const App: React.FC = () => {
   const toastTimerRef = useRef<number | null>(null);
 
   const [wsConnected, setWsConnected] = useState(false);
-  const [latestRunEvent, setLatestRunEvent] = useState<RunEvent | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const runEventListenersRef = useRef<Set<(evt: RunEvent) => void>>(new Set());
+  const refreshDebounceRef = useRef<number | null>(null);
   const userChoseNewRef = useRef<boolean>(false);
+  const prevIsDualPaneRef = useRef<boolean>(isDualPane);
+  const chatHasActiveInputRef = useRef<boolean>(false);
+  const chatBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const viewStateRef = useRef<{ isDualPane: boolean; screen: 'home' | 'chat'; activeConversationId: string }>({
+    isDualPane,
+    screen,
+    activeConversationId,
+  });
+  viewStateRef.current = { isDualPane, screen, activeConversationId };
+
+  const subscribeRunEvents = useCallback((listener: (evt: RunEvent) => void) => {
+    runEventListenersRef.current.add(listener);
+    return () => {
+      runEventListenersRef.current.delete(listener);
+    };
+  }, []);
 
   const showToast = useCallback((next: ToastState) => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -155,10 +182,47 @@ export const App: React.FC = () => {
     userChoseNewRef.current = false;
   }, [api]);
 
+  // Foldable Cover <-> Inner screen continuity:
+  // 1) When folding inner -> cover screen while user has an active conversation or unsent draft, keep Chat visible.
+  // 2) Reset any stale Android WebView scroll offset after fold/unfold or IME resize so the viewport never stalls.
+  useEffect(() => {
+    const wasDual = prevIsDualPaneRef.current;
+    prevIsDualPaneRef.current = isDualPane;
+    if (wasDual && !isDualPane) {
+      if (chatHasActiveInputRef.current || activeConversationId !== 'new') {
+        setScreen('chat');
+      }
+    }
+    window.requestAnimationFrame(() => {
+      window.scrollTo(0, 0);
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+    });
+  }, [isDualPane, activeConversationId]);
+
+  useEffect(() => {
+    const resetViewportScroll = () => {
+      if (window.scrollY !== 0 || document.documentElement.scrollTop !== 0 || document.body.scrollTop !== 0) {
+        window.scrollTo(0, 0);
+        document.documentElement.scrollTop = 0;
+        document.body.scrollTop = 0;
+      }
+    };
+    window.addEventListener('resize', resetViewportScroll);
+    window.addEventListener('orientationchange', resetViewportScroll);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', resetViewportScroll);
+    return () => {
+      window.removeEventListener('resize', resetViewportScroll);
+      window.removeEventListener('orientationchange', resetViewportScroll);
+      vv?.removeEventListener('resize', resetViewportScroll);
+    };
+  }, []);
+
   const loadAllData = useCallback(
-    async (refreshUsage = false) => {
+    async (refreshUsage = false, silent = false) => {
       if (!api.getAuth()) return;
-      setLoading(true);
+      if (!silent) setLoading(true);
       try {
         const [me, dash, convRes, modelRes] = await Promise.all([
           api.getMe(),
@@ -175,11 +239,29 @@ export const App: React.FC = () => {
       } catch {
         // Error handled inside ApiClient
       } finally {
-        setLoading(false);
+        if (!silent) setLoading(false);
       }
     },
     [api],
   );
+
+  const scheduleSilentRefresh = useCallback(() => {
+    if (refreshDebounceRef.current !== null) {
+      window.clearTimeout(refreshDebounceRef.current);
+    }
+    refreshDebounceRef.current = window.setTimeout(() => {
+      refreshDebounceRef.current = null;
+      void loadAllData(false, true);
+    }, 260);
+  }, [loadAllData]);
+
+  useEffect(() => {
+    return () => {
+      if (refreshDebounceRef.current !== null) {
+        window.clearTimeout(refreshDebounceRef.current);
+      }
+    };
+  }, []);
 
   // Auto-open the newest non-archived conversation in the right pane when unfolded
   useEffect(() => {
@@ -199,8 +281,31 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (userId) {
       void loadAllData(false);
+      void initNotificationChannel().then(() => {
+        if (isNotificationsEnabled()) {
+          void ensureNotificationPermission();
+        }
+      });
+    } else {
+      void syncBackgroundKeepAlive(0);
     }
   }, [userId, loadAllData]);
+
+  // Keep Android on-demand background foreground service synced to active task count (0 = stopped, zero idle battery drain)
+  useEffect(() => {
+    if (!userId) return;
+    void syncBackgroundKeepAlive(dashboard?.runs.running ?? 0);
+  }, [userId, dashboard?.runs.running]);
+
+  // Tapping a system task notification jumps directly to that conversation
+  useEffect(() => {
+    return listenNotificationTap((cid) => {
+      userChoseNewRef.current = false;
+      setDraftWorkspace(undefined);
+      setActiveConversationId(cid);
+      setScreen('chat');
+    });
+  }, []);
 
   // WebSocket live event bus with exponential backoff reconnect
   useEffect(() => {
@@ -237,10 +342,41 @@ export const App: React.FC = () => {
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(String(ev.data)) as { event: string; data: unknown };
-          if (msg.event === 'run_event') {
-            setLatestRunEvent(msg.data as RunEvent);
-          } else if (msg.event === 'run_finished' || msg.event === 'conversation_updated') {
-            void loadAllData(false);
+          if (msg.event === 'connected') {
+            const connData = msg.data as { runs?: DashboardData['runs'] };
+            if (connData?.runs) {
+              void syncBackgroundKeepAlive(connData.runs.running);
+            }
+          } else if (msg.event === 'run_event') {
+            const runEvt = msg.data as RunEvent;
+            for (const listener of runEventListenersRef.current) {
+              try {
+                listener(runEvt);
+              } catch {
+                // ignore individual listener error
+              }
+            }
+          } else if (msg.event === 'run_finished') {
+            const fin = msg.data as RunFinishedEvent;
+            if (fin?.runs) {
+              void syncBackgroundKeepAlive(fin.runs.running);
+            }
+            const vs = viewStateRef.current;
+            const isViewingThisConv =
+              document.visibilityState === 'visible' &&
+              (vs.isDualPane || vs.screen === 'chat') &&
+              Boolean(fin?.conversationId) &&
+              vs.activeConversationId === fin.conversationId;
+            if (fin && fin.status !== 'aborted' && !isViewingThisConv) {
+              void notifyTaskFinished(fin);
+            }
+            scheduleSilentRefresh();
+          } else if (msg.event === 'conversation_updated') {
+            const upd = msg.data as { runs?: DashboardData['runs'] };
+            if (upd?.runs) {
+              void syncBackgroundKeepAlive(upd.runs.running);
+            }
+            scheduleSilentRefresh();
           }
         } catch {
           // ignore
@@ -300,6 +436,8 @@ export const App: React.FC = () => {
         setSettingsOpen(false);
       } else if (nodeSheetOpen) {
         setNodeSheetOpen(false);
+      } else if ((isDualPane || screen === 'chat') && chatBackHandlerRef.current?.()) {
+        // Handled by an open in-chat sheet/drawer or edit mode
       } else if (isDualPane && splitMode === 'focus') {
         handleSplitModeChange('wide');
       } else if (!isDualPane && screen === 'chat') {
@@ -330,10 +468,20 @@ export const App: React.FC = () => {
     setScreen('chat');
   };
 
+  const handleActiveDraftChange = useCallback(
+    (hasActive: boolean) => {
+      chatHasActiveInputRef.current = hasActive;
+      if (hasActive && isDualPane) {
+        setScreen('chat');
+      }
+    },
+    [isDualPane],
+  );
   const handleNewChat = (workspacePath?: string) => {
     userChoseNewRef.current = true;
     setDraftWorkspace(workspacePath);
     setActiveConversationId('new');
+    setChatSessionNonce((n) => n + 1);
     setScreen('chat');
   };
 
@@ -449,6 +597,7 @@ export const App: React.FC = () => {
     <ChatPage
       api={api}
       conversationId={activeConversationId}
+      sessionNonce={chatSessionNonce}
       conversations={conversations}
       projects={projects}
       models={models}
@@ -456,25 +605,35 @@ export const App: React.FC = () => {
       defaultWorkspace={dashboard?.host.defaultWorkspace || ''}
       initialWorkspace={draftWorkspace}
       unreadTotal={dashboard?.unreadTotal || 0}
-      latestRunEvent={latestRunEvent}
+      subscribeRunEvents={subscribeRunEvents}
       wsConnected={wsConnected}
       isDualPane={isDualPane}
       splitMode={splitMode}
       onSplitModeChange={handleSplitModeChange}
       onBackHome={() => {
         setScreen('home');
-        void loadAllData(false);
+        scheduleSilentRefresh();
       }}
       onSelectConversation={(id) => {
         userChoseNewRef.current = id === 'new';
         if (id !== 'new') setDraftWorkspace(undefined);
+        setActiveConversationId(id);
+        if (id === 'new') setChatSessionNonce((n) => n + 1);
+        setScreen('chat');
+      }}
+      onPromoteConversation={(id) => {
+        userChoseNewRef.current = false;
+        setDraftWorkspace(undefined);
         setActiveConversationId(id);
         setScreen('chat');
       }}
       onNewChatInWorkspace={handleNewChat}
       onLongPressConversation={(item) => setActionTarget({ item, mode: 'menu' })}
       onOpenSettings={() => setSettingsOpen(true)}
-      onConversationChanged={() => void loadAllData(false)}
+      onConversationChanged={scheduleSilentRefresh}
+      onNotify={(text) => showToast({ text })}
+      onActiveDraftChange={handleActiveDraftChange}
+      backHandlerRef={chatBackHandlerRef}
     />
   );
 
@@ -490,17 +649,21 @@ export const App: React.FC = () => {
             void loadAllData(true);
           }}
         />
-      ) : isDualPane ? (
+      ) : (
         <>
-          <aside className="split-master" aria-label="Antigravity 主控看板">
+          <aside
+            className={`split-master ${!isDualPane && screen !== 'home' ? 'pane-hidden' : ''}`}
+            aria-label="Antigravity 主控看板"
+          >
             {homeElement}
           </aside>
-          <section className="split-detail" aria-label="Antigravity 远程对话">
+          <section
+            className={`split-detail ${!isDualPane && screen !== 'chat' ? 'pane-hidden' : ''}`}
+            aria-label="Antigravity 远程对话"
+          >
             {chatElement}
           </section>
         </>
-      ) : (
-        <div className="single-pane-view">{screen === 'home' ? homeElement : chatElement}</div>
       )}
 
       <ConversationActionSheet

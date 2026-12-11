@@ -5,7 +5,7 @@ import type { Duplex } from 'node:stream';
 import tls from 'node:tls';
 import { URL } from 'node:url';
 import WebSocket from 'ws';
-import type { AppConfig } from './config.js';
+import { probeLocalProxy, type AppConfig } from './config.js';
 
 export type TunnelState = 'disabled' | 'connecting' | 'connected' | 'reconnecting' | 'error';
 
@@ -48,7 +48,7 @@ type InboundTunnelMsg =
   | { type: 'pong' };
 
 /**
- * Minimal zero-dependency HTTP CONNECT agent for wss:// over an optional local HTTP proxy (e.g. 127.0.0.1:7890).
+ * Minimal zero-dependency HTTP CONNECT agent for wss:// over an optional local HTTP proxy (e.g. AGY_PROXY).
  */
 class HttpConnectTlsAgent extends https.Agent {
   private readonly proxyHost: string;
@@ -120,19 +120,23 @@ class HttpConnectTlsAgent extends https.Agent {
 
 export class TunnelClient {
   private readonly config: AppConfig;
-  private readonly proxyUrl: string;
+  private proxyUrl: string;
+  private readonly onProxyChange?: (proxyUrl: string) => void;
   private ws: WebSocket | null = null;
   private state: TunnelState = 'disabled';
   private lastError = '';
   private reconnectAttempt = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private lastPongAt = 0;
+  private connecting = false;
   private stopped = false;
   private readonly localSockets = new Map<string, WebSocket>();
 
-  constructor(config: AppConfig, detectedProxy = '') {
+  constructor(config: AppConfig, detectedProxy = '', onProxyChange?: (proxyUrl: string) => void) {
     this.config = config;
     this.proxyUrl = config.agyProxy || detectedProxy;
+    this.onProxyChange = onProxyChange;
     if (config.vpsRelayUrl && config.vpsTunnelSecret) {
       this.state = 'connecting';
     }
@@ -153,7 +157,7 @@ export class TunnelClient {
       return;
     }
     this.stopped = false;
-    this.connect();
+    void this.connect();
   }
 
   public stop(): void {
@@ -182,9 +186,26 @@ export class TunnelClient {
     }
   }
 
-  private connect(): void {
-    if (this.stopped) return;
+  private async connect(): Promise<void> {
+    if (this.stopped || this.connecting) return;
+    this.connecting = true;
     this.state = this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting';
+
+    try {
+      // Re-check optional proxy env before each attempt so proxy updates apply cleanly on reconnect.
+      if (!this.config.agyProxy) {
+        const probed = await probeLocalProxy();
+        if (probed !== this.proxyUrl) {
+          this.proxyUrl = probed;
+          this.onProxyChange?.(probed);
+          console.log(`[Tunnel] Proxy changed -> ${probed || 'direct'}`);
+        }
+      }
+    } finally {
+      this.connecting = false;
+    }
+
+    if (this.stopped) return;
 
     const ts = String(Math.floor(Date.now() / 1000));
     const sig = crypto
@@ -215,21 +236,30 @@ export class TunnelClient {
       this.state = 'connected';
       this.lastError = '';
       this.reconnectAttempt = 0;
+      this.lastPongAt = Date.now();
       console.log(
         `[Tunnel] Connected to VPS relay (${this.config.vpsRelayUrl}) as node "${this.config.vpsNodeId}"${useProxy ? ` via ${this.proxyUrl}` : ''}`,
       );
 
       if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (Date.now() - this.lastPongAt > 55_000) {
+          console.warn('[Tunnel] Heartbeat timeout (>55s without pong), forcing reconnect...');
+          ws.terminate();
+          return;
         }
+        ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
       }, 20_000);
     });
 
     ws.on('message', (raw) => {
+      this.lastPongAt = Date.now();
       try {
         const msg = JSON.parse(raw.toString('utf-8')) as InboundTunnelMsg;
+        if (msg.type === 'pong') {
+          return;
+        }
         if (msg.type === 'http_req') {
           void this.handleHttpForward(msg);
         } else if (msg.type === 'ws_open') {
@@ -267,10 +297,13 @@ export class TunnelClient {
 
       this.lastError = `Disconnected (code ${code}${reason.length ? `: ${reason.toString()}` : ''})`;
       this.state = 'reconnecting';
-      const delayMs = Math.min(30_000, 1000 * Math.pow(2, Math.min(this.reconnectAttempt, 5)));
+      const delayMs = Math.min(16_000, 1000 * Math.pow(2, Math.min(this.reconnectAttempt, 4)));
       this.reconnectAttempt += 1;
       console.log(`[Tunnel] ${this.lastError}. Reconnecting in ${Math.round(delayMs / 1000)}s...`);
-      this.reconnectTimer = setTimeout(() => this.connect(), delayMs);
+      if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = setTimeout(() => {
+        void this.connect();
+      }, delayMs);
     });
   }
 

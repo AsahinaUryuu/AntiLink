@@ -9,7 +9,9 @@ mobile-app/dist/
 .env.local
 .env.*.local
 server/data/
+server/logs/
 vps-relay/data/
+dist-apk/
 *.pem
 *.key
 *.jks
